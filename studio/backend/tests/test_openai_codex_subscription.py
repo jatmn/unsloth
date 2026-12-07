@@ -2250,6 +2250,7 @@ def test_codex_chat_receives_the_current_date(monkeypatch):
         (False, 128_000, 400, False),
         (True, 128_000, 200, False),
         (True, 128_000, 400, True),
+        (True, 128_000, "event", False),
         (True, 8_000, None, False),
     ],
 )
@@ -2323,23 +2324,31 @@ def test_subscription_auto_compaction_at_threshold_and_on_overflow(
         summarizing = cloud_compaction.SUMMARY_SYSTEM_PROMPT in body["instructions"]
         history = json.dumps(body["input"])
         seen.append((summarizing, body))
-        if with_tools and len(seen) == 1:
+        overflows = not summarizing and overflow_status and len(history) > 22_000
+        summarized = any(earlier for earlier, _ in seen)
+        if (
+            with_tools
+            and not summarizing
+            and (len(seen) == 1 or (summarized and not overflows and len(tool_calls) == 1))
+        ):
             return sse(
                 {
                     "type": "response.output_item.done",
                     "item": {
                         "type": "function_call",
-                        "call_id": "call_compact",
+                        "call_id": f"call_compact_{len(seen)}",
                         "name": "test_tool",
-                        "arguments": "{}",
+                        "arguments": json.dumps({"round": len(tool_calls)}),
                     },
                 },
                 {"type": "response.completed", "response": {}},
             )
-        if not summarizing and overflow_status and len(history) > 22_000:
+        if overflows:
             error = {"code": "context_length_exceeded", "message": "Please reduce the input."}
             if overflow_status == 400:
                 return httpx.Response(400, json = {"error": error})
+            if overflow_status == "event":
+                return sse({"type": "error", **error})
             return sse({"type": "response.failed", "response": {"error": error}})
         return sse(
             {
@@ -2362,8 +2371,7 @@ def test_subscription_auto_compaction_at_threshold_and_on_overflow(
     thread_id = "codex-overflow-recovery" if opt_in and overflow_status == 200 else None
     if thread_id:
         studio_db.upsert_chat_thread({"id": thread_id, "modelType": "base", "createdAt": 1})
-    # Even if the request carries the global rolling settings, the saved subscription opt-in
-    # is the authority. Use the larger catalogued window so overflow tests reach upstream.
+    # The saved opt-in, not the request's compaction fields, decides.
     payload = ChatCompletionRequest(
         messages = messages,
         provider_id = row["id"],
@@ -2396,7 +2404,11 @@ def test_subscription_auto_compaction_at_threshold_and_on_overflow(
         assert "Continued." not in result
         return
 
-    assert len(chat_requests) == 1 + bool(overflow_status) + with_tools
+    if with_tools:
+        # The second tool round reuses the summary instead of writing it again.
+        second_call = [i for i, (summarizing, _) in enumerate(seen) if not summarizing][2]
+        assert not any(summarizing for summarizing, _ in seen[second_call:])
+    assert len(chat_requests) == 1 + bool(overflow_status) + 2 * with_tools
     assert seen[0][0] is (overflow_status is None)
     assert any(summarizing and body["tool_choice"] == "none" for summarizing, body in seen)
     fitted_input = json.dumps(chat_requests[-1]["input"])
@@ -2407,7 +2419,7 @@ def test_subscription_auto_compaction_at_threshold_and_on_overflow(
     assert "context_length_exceeded" not in result
     assert "context_truncated" in result
     if with_tools:
-        assert tool_calls == [("test_tool", {})]
+        assert tool_calls == [("test_tool", {"round": 0}), ("test_tool", {"round": 1})]
         assert "Tool result" in fitted_input
     if thread_id:
         monkeypatch.setattr(cloud_compaction, "_memory_summaries", OrderedDict())
